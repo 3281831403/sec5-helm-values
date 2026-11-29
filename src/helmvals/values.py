@@ -35,6 +35,26 @@ def _copy(value: Any) -> Any:
     return value
 
 
+def _kind(value: Any) -> str:
+    """Distinct structural/scalar kinds used for type conflict detection.
+
+    ``bool`` is checked before ``int`` because ``True`` is also an ``int``.
+    """
+    if isinstance(value, Mapping):
+        return "map"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    return "null"
+
+
 def _unescape(body: str) -> str:
     out: List[str] = []
     index = 0
@@ -65,7 +85,9 @@ def _scalar(text: str) -> Any:
         return False
     if _INT_RE.match(text):
         return int(text)
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+    if text[:1] in ("'", '"'):
+        if len(text) < 2 or text[-1] != text[0]:
+            raise ValuesError("bad-string")
         body = text[1:-1]
         if text[0] == '"':
             return _unescape(body)
@@ -80,12 +102,12 @@ def _entries(text: str) -> List[Tuple[int, str, int]]:
         line = raw.rstrip()
         if not line.strip():
             continue
-        if line.lstrip().startswith("#"):
-            continue
-        body = line.lstrip(" ")
+        body = line.lstrip(" \t")
         indent_text = line[: len(line) - len(body)]
         if "\t" in indent_text:
             raise ValuesError("tab-indent", "line %d" % number)
+        if body.startswith("#"):
+            continue
         entries.append((len(indent_text), body, number))
     return entries
 
@@ -114,6 +136,8 @@ def parse_values(text: str) -> Dict[str, Any]:
         key = key.strip()
         if not key or not _KEY_RE.match(key):
             raise ValuesError("bad-key", "line %d" % number)
+        if key in parent:
+            raise ValuesError("duplicate-key", "line %d" % number)
         rest = rest.strip()
         if rest:
             parent[key] = _scalar(rest)
@@ -129,14 +153,14 @@ def parse_values(text: str) -> Dict[str, Any]:
 
 
 def _sensitive_keys(options: Mapping[str, Any]) -> Tuple[str, ...]:
-    return tuple(str(entry) for entry in (options.get("secret_keys") or ()))
+    return tuple(str(entry) for entry in (options.get("sensitive_keys") or ()))
 
 
 def _is_sensitive(path: str, sensitive: Sequence[str]) -> bool:
-    lowered = path.lower()
+    """Case sensitive exact match or match of a parent path."""
     for entry in sensitive:
-        text = str(entry).lower()
-        if lowered == text or lowered.startswith(text + "."):
+        text = str(entry)
+        if path == text or path.startswith(text + "."):
             return True
     return False
 
@@ -159,24 +183,86 @@ def check_sensitive(
     }
 
 
+def _split_set_chunks(text: str) -> List[str]:
+    """Split a --set expression on commas, ignoring commas inside quotes."""
+    chunks: List[str] = []
+    start = 0
+    quote = ""
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if quote == '"':
+            if character == "\\":
+                index += 2
+                continue
+            if character == '"':
+                quote = ""
+        elif quote == "'":
+            if character == "'":
+                quote = ""
+        elif character in ('"', "'"):
+            quote = character
+        elif character == ",":
+            chunks.append(text[start:index])
+            start = index + 1
+        index += 1
+    if quote:
+        raise ValuesError("bad-string")
+    chunks.append(text[start:])
+    return chunks
+
+
 def _parse_set(text: str) -> Dict[str, Any]:
-    """Parse a comma separated ``path=value`` expression into a mapping."""
+    """Parse a comma separated ``path=value`` expression into a nested mapping."""
     result: Dict[str, Any] = {}
-    for chunk in text.split(","):
-        if not chunk.strip():
+    seen_paths: set = set()
+    for chunk in _split_set_chunks(text):
+        stripped = chunk.strip()
+        if not stripped:
             continue
-        if "=" not in chunk:
-            raise ValuesError("bad-set", chunk.strip())
-        path, _, raw = chunk.partition("=")
-        segments = path.strip().split(".")
-        if not segments or any(not _KEY_RE.match(segment or "") for segment in segments):
-            raise ValuesError("bad-set", path.strip())
-        value = _scalar(raw.strip())
-        path = ".".join(segments)
-        if path in result:
-            raise ValuesError("duplicate-key", path)
-        result[path] = value
+        if "=" not in stripped:
+            raise ValuesError("bad-set")
+        path_text, _, raw = stripped.partition("=")
+        path_text = path_text.strip()
+        segments = path_text.split(".")
+        if any(not segment or not _KEY_RE.match(segment) for segment in segments):
+            raise ValuesError("bad-set", path_text)
+        value_text = raw.strip()
+        if not value_text:
+            raise ValuesError("bad-set", path_text)
+        value = _scalar(value_text)
+        dotted = ".".join(segments)
+        if dotted in seen_paths:
+            raise ValuesError("duplicate-key", dotted)
+        seen_paths.add(dotted)
+        node = result
+        for segment in segments[:-1]:
+            existing = node.get(segment)
+            if isinstance(existing, dict):
+                node = existing
+            elif existing is None:
+                child: Dict[str, Any] = {}
+                node[segment] = child
+                node = child
+            else:
+                raise ValuesError("bad-set", dotted)
+        last = segments[-1]
+        if last in node:
+            raise ValuesError("bad-set", dotted)
+        node[last] = value
     return result
+
+
+def _assert_within_depth(
+    value: Mapping[str, Any], depth: int, path: str, max_depth: int
+) -> None:
+    if depth > max_depth:
+        raise ValuesError("depth-exceeded", path)
+    for key in sorted(value, key=lambda item: str(item)):
+        child = value[key]
+        child_path = key if not path else path + "." + key
+        if isinstance(child, Mapping):
+            _assert_within_depth(child, depth + 1, child_path, max_depth)
 
 
 def _merge_into(
@@ -189,25 +275,27 @@ def _merge_into(
     allow_type_change: bool,
 ) -> Dict[str, Any]:
     for key, value in source.items():
-        if not isinstance(key, str) or not key:
-            raise ValuesError("bad-key", str(key))
         path = key if not prefix else prefix + "." + key
-        if depth > max_depth + 1:
+        if not isinstance(key, str) or not key or not _KEY_RE.match(key):
+            raise ValuesError("bad-key", path)
+        if depth > max_depth:
             raise ValuesError("depth-exceeded", path)
         if value is None:
-            target[key] = target.get(key)
+            # null means delete: remove thoroughly, never write a null back.
+            target.pop(key, None)
             continue
         if _is_sensitive(path, sensitive):
-            raise ValuesError("sensitive-blocked", path + "=" + str(value))
-        existing = target.get(key)
+            raise ValuesError("sensitive-blocked", path)
+        if key in target and target[key] is not None:
+            if _kind(target[key]) != _kind(value):
+                if not allow_type_change:
+                    raise ValuesError("type-conflict", path)
         if isinstance(value, Mapping):
-            if isinstance(existing, dict):
-                child = _copy(existing)
-            else:
-                child = {}
+            existing = target.get(key)
+            child = _copy(existing) if isinstance(existing, Mapping) else {}
             _merge_into(
                 child,
-                dict(value),
+                value,
                 path,
                 depth + 1,
                 sensitive,
@@ -215,22 +303,9 @@ def _merge_into(
                 allow_type_change,
             )
             target[key] = child
-            continue
-        if isinstance(existing, list) and isinstance(value, list):
-            merged_items = _copy(existing)
-            for item in value:
-                if item not in merged_items:
-                    merged_items.append(_copy(item))
-            target[key] = merged_items
-            continue
-        if (
-            not allow_type_change
-            and isinstance(existing, (str, int, float, bool))
-            and isinstance(value, (str, int, float, bool))
-            and type(existing) is not type(value)
-        ):
-            raise ValuesError("type-conflict", path)
-        target[key] = _copy(value)
+        else:
+            # Arrays are replaced wholesale; scalars simply overwrite.
+            target[key] = _copy(value)
     return target
 
 
@@ -239,10 +314,13 @@ def merge(
     override: Any,
     policy: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Merge ``override`` onto a copy of ``base``."""
+    """Merge ``override`` onto a copy of ``base`` without mutating either."""
     options = dict(policy or {})
     sensitive = _sensitive_keys(options)
-    max_depth = int(options.get("max_depth") or DEFAULT_MAX_DEPTH)
+    if "max_depth" in options and options["max_depth"] is not None:
+        max_depth = int(options["max_depth"])
+    else:
+        max_depth = DEFAULT_MAX_DEPTH
     allow_type_change = bool(options.get("allow_type_change", False))
     if isinstance(override, str):
         override = _parse_set(override)
@@ -251,7 +329,10 @@ def merge(
     if base is not None and not isinstance(base, Mapping):
         raise TypeError("base must be a mapping")
     result = _copy(dict(base or {}))
-    _merge_into(result, dict(override), "", 1, sensitive, max_depth, allow_type_change)
+    _assert_within_depth(result, 1, "", max_depth)
+    _merge_into(
+        result, override, "", 1, sensitive, max_depth, allow_type_change
+    )
     return result
 
 
@@ -275,35 +356,36 @@ def _render_value(value: Any) -> str:
     raise ValuesError("bad-value")
 
 
-def _render_into(values: Mapping[str, Any], prefix: str, lines: List[str]) -> None:
-    for key in sorted(values):
-        if not isinstance(key, str) or not key:
+def _collect_leaves(
+    value: Mapping[str, Any], prefix: str, leaves: List[Tuple[str, Any]]
+) -> None:
+    for key in value:
+        if not isinstance(key, str) or not key or not _KEY_RE.match(key):
             raise ValuesError("bad-key", str(key))
         path = key if not prefix else prefix + "." + key
-        value = values[key]
-        if isinstance(value, Mapping):
-            _render_into(value, path, lines)
-            continue
-        lines.append(path + "=" + _render_value(value))
+        item = value[key]
+        if isinstance(item, Mapping):
+            _collect_leaves(item, path, leaves)
+        else:
+            leaves.append((path, item))
 
 
 def render_plan(values: Mapping[str, Any]) -> List[str]:
     """Render values as sorted ``path=value`` lines for a release plan."""
     if not isinstance(values, Mapping):
         raise TypeError("values must be a mapping")
-    lines: List[str] = []
-    _render_into(values, "", lines)
-    return lines
+    leaves: List[Tuple[str, Any]] = []
+    _collect_leaves(values, "", leaves)
+    return [path + "=" + _render_value(item) for path, item in sorted(leaves)]
 
 
 def batch_merge(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Merge several independent layers, each with its own base and policy."""
     results: List[Dict[str, Any]] = []
-    shared = _copy(items[0].get("base") if items else {})
     for item in items:
         try:
             merged = merge(
-                shared,
+                item.get("base"),
                 item.get("override"),
                 item.get("policy"),
             )
